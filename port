@@ -450,8 +450,7 @@ finish() {
     if (( rollback )); then
         printf '%s\n' 'Rotation failed; rolling back to previous port and rules.' >&2
         if (( USE_NFT )); then
-            if ! { systemctl stop tailscaled.service &&
-                   cp -aT -- "$work/nft.original" "$nft_conf" &&
+            if ! { cp -aT -- "$work/nft.original" "$nft_conf" &&
                    cp -aT -- "$work/ts.original" "$ts_conf" &&
                    systemctl reload nftables.service &&
                    systemctl restart tailscaled.service; }; then
@@ -459,8 +458,7 @@ finish() {
                 exit 1
             fi
         else
-            if ! { systemctl stop tailscaled.service &&
-                   cp -aT -- "$work/ts.original" "$ts_conf" &&
+            if ! { cp -aT -- "$work/ts.original" "$ts_conf" &&
                    systemctl restart tailscaled.service; }; then
                 printf 'Automatic rollback failed; backups preserved in %s\n' "$work" >&2
                 exit 1
@@ -521,14 +519,11 @@ awk -v port="$new_port" '
 
 printf 'Rotating Tailscale UDP listen port from %s to %s.\n' "$old_port" "$new_port"
 rollback=1
-systemctl stop tailscaled.service
 if (( USE_NFT )); then
     mv -T -- "$work/nft.new" "$nft_conf"
-fi
-mv -T -- "$work/ts.new" "$ts_conf"
-if (( USE_NFT )); then
     systemctl reload nftables.service
 fi
+mv -T -- "$work/ts.new" "$ts_conf"
 systemctl restart tailscaled.service
 
 for attempt in {1..20}; do
