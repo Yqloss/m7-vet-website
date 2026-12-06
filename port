@@ -1,0 +1,575 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+
+usage() {
+    cat <<'EOF'
+Usage:
+  install.sh --block-v4 [options]     Install /root/port and configure nftables to block non-LAN IPv4 direct
+  install.sh --no-block-v4 [options]  Install /root/port only (no nftables rules; rotate Tailscale UDP port only)
+
+Supported OS:
+  Debian and Arch Linux (systemd + /etc/default/tailscaled)
+
+Options:
+  --block-v4, --nft               Enable nftables blocking of non-LAN IPv4 direct (or set BLOCK_V4=1)
+  --no-block-v4, --no-nft         Disable nftables blocking; rotate Tailscale port only (or set BLOCK_V4=0)
+  --allow-v4-cidrs "<cidrs>"      Comma-separated IPv4 CIDRs allowed for direct traffic
+                                  (default: 192.168.0.0/16, 10.12.0.0/16)
+  --install-path <path>           Path to install the rotation script (default: /root/port)
+  --force-replace-nft             Back up and replace /etc/nftables.conf if it has other rules or flush ruleset
+  --rotate-now                    Trigger a port rotation immediately after installation
+  -h, --help                      Show this help message
+
+Interactive mode:
+  When run in a TTY without --block-v4 or --no-block-v4, the script prompts whether to enable nftables IPv4 blocking.
+EOF
+}
+
+BLOCK_V4="${BLOCK_V4:-}"
+ALLOW_V4_CIDRS="${ALLOW_V4_CIDRS:-}"
+ALLOW_V4_CIDRS_EXPLICIT=0
+INSTALL_PATH="${INSTALL_PATH:-/root/port}"
+FORCE_REPLACE_NFT=0
+ROTATE_NOW=0
+
+while (( $# > 0 )); do
+    case "$1" in
+        --block-v4|--nft)
+            BLOCK_V4=1
+            shift
+            ;;
+        --no-block-v4|--no-nft)
+            BLOCK_V4=0
+            shift
+            ;;
+        --allow-v4-cidrs)
+            (( $# >= 2 )) || die '--allow-v4-cidrs requires an argument.'
+            ALLOW_V4_CIDRS=$2
+            ALLOW_V4_CIDRS_EXPLICIT=1
+            shift 2
+            ;;
+        --install-path)
+            (( $# >= 2 )) || die '--install-path requires an argument.'
+            INSTALL_PATH=$2
+            shift 2
+            ;;
+        --force-replace-nft)
+            FORCE_REPLACE_NFT=1
+            shift
+            ;;
+        --rotate-now)
+            ROTATE_NOW=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            die "Unknown option: $1 (use --help for usage)"
+            ;;
+    esac
+done
+
+(( EUID == 0 )) || die 'This installer must be run as root.'
+
+check_distro() {
+    [[ -r /etc/os-release ]] || die 'Cannot read /etc/os-release; only Debian and Arch Linux are supported.'
+    local id="" id_like=""
+    # shellcheck disable=SC1091
+    source /etc/os-release
+    id="${ID:-}"
+    id_like="${ID_LIKE:-}"
+    case " $id $id_like " in
+        *" debian "*|*" arch "*|*" archlinux "*) ;;
+        *) die "Unsupported distribution (${id:-unknown}); only Debian and Arch Linux are supported." ;;
+    esac
+}
+
+check_distro
+
+if [[ -z $BLOCK_V4 ]]; then
+    if [[ -t 0 ]]; then
+        read -r -p 'Configure nftables to block non-LAN IPv4 direct connections? [y/N]: ' answer
+        case "$answer" in
+            y|Y|yes|YES) BLOCK_V4=1 ;;
+            *) BLOCK_V4=0 ;;
+        esac
+    else
+        die 'Non-interactive mode requires --block-v4 or --no-block-v4 (or BLOCK_V4=1/0).'
+    fi
+fi
+
+[[ $BLOCK_V4 == 0 || $BLOCK_V4 == 1 ]] || die "Invalid BLOCK_V4 value: $BLOCK_V4 (expected 0 or 1)."
+
+if [[ -z $ALLOW_V4_CIDRS ]]; then
+    ALLOW_V4_CIDRS='192.168.0.0/16, 10.12.0.0/16'
+fi
+
+required_cmds=(bash realpath systemd-run flock systemctl sed awk ss shuf mktemp cp mv rmdir unlink grep sleep cmp stat)
+if (( BLOCK_V4 )); then
+    required_cmds+=(nft)
+fi
+for cmd in "${required_cmds[@]}"; do
+    command -v "$cmd" >/dev/null 2>&1 || die "Missing required command: $cmd"
+done
+
+ts_conf=/etc/default/tailscaled
+[[ -f $ts_conf && ! -L $ts_conf ]] || die "Regular file $ts_conf not found; ensure Tailscale is installed."
+systemctl is-active --quiet tailscaled.service || die 'tailscaled.service is not active; start tailscaled first.'
+
+current_port=$(sed -nE 's/^[[:space:]]*PORT[[:space:]]*=[[:space:]]*"?([0-9]{1,5})"?[[:space:]]*$/\1/p' "$ts_conf")
+[[ $current_port =~ ^[0-9]{1,5}$ ]] && (( 10#$current_port <= 65535 )) || die "Could not parse a valid PORT from $ts_conf."
+
+ensure_file_mode() {
+    local path=$1 want_mode=$2
+    local cur
+    cur=$(stat -c '%u:%g:%a' -- "$path")
+    if [[ $cur != "0:0:${want_mode}" ]]; then
+        chown root:root -- "$path"
+        chmod "$want_mode" -- "$path"
+        return 0
+    fi
+    return 1
+}
+
+configure_nft() {
+    local nft_conf=/etc/nftables.conf
+    local nft_bin tmp_nft backup_path remain exec_reload dropin_dir dropin_file tmp_dropin
+    local need_backup=0 nft_changed=0 nft_needs_apply=0 live_nft
+    nft_bin=$(command -v nft)
+
+    if [[ -L $nft_conf ]]; then
+        die "$nft_conf is a symlink; refusing to modify."
+    fi
+
+    tmp_nft=$(mktemp /etc/.nftables-install.XXXXXX)
+    trap 'rm -f -- "${tmp_nft:-}" "${tmp_dropin:-}"' RETURN
+
+    write_fresh_nft() {
+        cat > "$tmp_nft" <<EOF
+#!${nft_bin} -f
+
+destroy table ip tailscale_no_v4_direct
+table ip tailscale_no_v4_direct {
+	chain inbound {
+		type filter hook input priority -10; policy accept;
+		iifname != "tailscale0" ip saddr != { ${ALLOW_V4_CIDRS} } udp dport ${current_port} counter drop
+	}
+	chain outbound {
+		type filter hook output priority -10; policy accept;
+		oifname != "tailscale0" ip daddr != { ${ALLOW_V4_CIDRS} } udp sport ${current_port} counter drop
+	}
+}
+EOF
+    }
+
+    if [[ ! -e $nft_conf ]]; then
+        write_fresh_nft
+    elif grep -Eq '^[[:space:]]*table[[:space:]]+ip[[:space:]]+tailscale_no_v4_direct[[:space:]]*\{' "$nft_conf"; then
+        if grep -Eq '^[[:space:]]*flush[[:space:]]+ruleset([[:space:]]|;|$)' "$nft_conf" && (( ! FORCE_REPLACE_NFT )); then
+            die "$nft_conf contains 'flush ruleset'; reloading it would wipe Tailscale or other firewall rules. Clean it manually or pass --force-replace-nft."
+        fi
+        if (( FORCE_REPLACE_NFT )); then
+            need_backup=1
+            write_fresh_nft
+        elif (( ALLOW_V4_CIDRS_EXPLICIT )); then
+            awk -v port="$current_port" -v cidrs="$ALLOW_V4_CIDRS" '
+                /^[[:space:]]*destroy[[:space:]]+table[[:space:]]+ip[[:space:]]+tailscale_no_v4_direct[[:space:]]*;?[[:space:]]*$/ { next }
+                !skip && /^[[:space:]]*table[[:space:]]+ip[[:space:]]+tailscale_no_v4_direct[[:space:]]*\{/ {
+                    print "destroy table ip tailscale_no_v4_direct"
+                    print "table ip tailscale_no_v4_direct {"
+                    print "\tchain inbound {"
+                    print "\t\ttype filter hook input priority -10; policy accept;"
+                    print "\t\tiifname != \"tailscale0\" ip saddr != { " cidrs " } udp dport " port " counter drop"
+                    print "\t}"
+                    print "\tchain outbound {"
+                    print "\t\ttype filter hook output priority -10; policy accept;"
+                    print "\t\toifname != \"tailscale0\" ip daddr != { " cidrs " } udp sport " port " counter drop"
+                    print "\t}"
+                    print "}"
+                    skip = 1
+                    depth = gsub(/\{/, "{") - gsub(/\}/, "}")
+                    if (depth <= 0) skip = 0
+                    tables++
+                    next
+                }
+                skip {
+                    depth += gsub(/\{/, "{") - gsub(/\}/, "}")
+                    if (depth <= 0) skip = 0
+                    next
+                }
+                { print }
+                END { if (tables != 1 || skip) exit 1 }
+            ' "$nft_conf" > "$tmp_nft" || die "Failed to update existing tailscale_no_v4_direct table in $nft_conf."
+        else
+            awk -v port="$current_port" '
+                /^[[:space:]]*destroy[[:space:]]+table[[:space:]]+ip[[:space:]]+tailscale_no_v4_direct[[:space:]]*;?[[:space:]]*$/ { next }
+                !inside && /^[[:space:]]*table[[:space:]]+ip[[:space:]]+tailscale_no_v4_direct[[:space:]]*\{/ {
+                    print "destroy table ip tailscale_no_v4_direct"
+                    inside = 1
+                    depth = gsub(/\{/, "{") - gsub(/\}/, "}")
+                    tables++
+                    print
+                    if (depth <= 0) inside = 0
+                    next
+                }
+                inside {
+                    if (/udp[[:space:]]+dport[[:space:]]+[0-9]+[[:space:]]+counter[[:space:]]+drop/) {
+                        inbound += sub(/udp[[:space:]]+dport[[:space:]]+[0-9]+/, "udp dport " port)
+                    }
+                    if (/udp[[:space:]]+sport[[:space:]]+[0-9]+[[:space:]]+counter[[:space:]]+drop/) {
+                        outbound += sub(/udp[[:space:]]+sport[[:space:]]+[0-9]+/, "udp sport " port)
+                    }
+                    depth += gsub(/\{/, "{") - gsub(/\}/, "}")
+                    print
+                    if (depth <= 0) inside = 0
+                    next
+                }
+                { print }
+                END { if (tables != 1 || inside || inbound != 1 || outbound != 1) exit 1 }
+            ' "$nft_conf" > "$tmp_nft" || die "Existing tailscale_no_v4_direct table in $nft_conf has unexpected structure."
+        fi
+    else
+        if (( FORCE_REPLACE_NFT )) || { ! systemctl is-active --quiet nftables.service && ! systemctl is-enabled --quiet nftables.service 2>/dev/null; }; then
+            need_backup=1
+            write_fresh_nft
+        elif grep -Eq '^[[:space:]]*flush[[:space:]]+ruleset([[:space:]]|;|$)' "$nft_conf"; then
+            die "$nft_conf is active/enabled and contains 'flush ruleset'; remove 'flush ruleset' or pass --force-replace-nft."
+        else
+            cp -a -- "$nft_conf" "$tmp_nft"
+            cat >> "$tmp_nft" <<EOF
+
+destroy table ip tailscale_no_v4_direct
+table ip tailscale_no_v4_direct {
+	chain inbound {
+		type filter hook input priority -10; policy accept;
+		iifname != "tailscale0" ip saddr != { ${ALLOW_V4_CIDRS} } udp dport ${current_port} counter drop
+	}
+	chain outbound {
+		type filter hook output priority -10; policy accept;
+		oifname != "tailscale0" ip daddr != { ${ALLOW_V4_CIDRS} } udp sport ${current_port} counter drop
+	}
+}
+EOF
+        fi
+    fi
+
+    nft --check --file "$tmp_nft"
+
+    if [[ ! -f $nft_conf ]] || ! cmp -s -- "$tmp_nft" "$nft_conf"; then
+        if (( need_backup )) && [[ -f $nft_conf ]]; then
+            backup_path="${nft_conf}.bak.$(date +%Y%m%d%H%M%S)"
+            cp -a -- "$nft_conf" "$backup_path"
+            printf 'Backed up existing %s to %s.\n' "$nft_conf" "$backup_path"
+        fi
+        chown root:root -- "$tmp_nft"
+        chmod 0755 -- "$tmp_nft"
+        mv -T -- "$tmp_nft" "$nft_conf"
+        tmp_nft=""
+        nft_changed=1
+        nft_needs_apply=1
+    else
+        rm -f -- "$tmp_nft"
+        tmp_nft=""
+        if ensure_file_mode "$nft_conf" 755; then
+            nft_changed=1
+        fi
+    fi
+
+    systemctl list-unit-files nftables.service >/dev/null 2>&1 || die 'nftables.service not found; install nftables first.'
+    remain=$(systemctl show --property=RemainAfterExit --value nftables.service || true)
+    exec_reload=$(systemctl show --property=ExecReload --value nftables.service || true)
+    dropin_dir=/etc/systemd/system/nftables.service.d
+    dropin_file="${dropin_dir}/override.conf"
+    if [[ $remain != yes || -z $exec_reload || -f $dropin_file ]]; then
+        if [[ $remain != yes || -z $exec_reload ]]; then
+            mkdir -p -- "$dropin_dir"
+            tmp_dropin=$(mktemp "${dropin_dir}/.override.XXXXXX")
+            cat > "$tmp_dropin" <<EOF
+[Service]
+RemainAfterExit=yes
+ExecReload=${nft_bin} -f /etc/nftables.conf
+EOF
+            if [[ ! -f $dropin_file ]] || ! cmp -s -- "$tmp_dropin" "$dropin_file"; then
+                chown root:root -- "$tmp_dropin"
+                chmod 0644 -- "$tmp_dropin"
+                mv -T -- "$tmp_dropin" "$dropin_file"
+                tmp_dropin=""
+                systemctl daemon-reload
+                printf 'Installed systemd drop-in: %s\n' "$dropin_file"
+            else
+                rm -f -- "$tmp_dropin"
+                tmp_dropin=""
+                ensure_file_mode "$dropin_file" 644 || true
+            fi
+        fi
+    fi
+
+    if ! systemctl is-enabled --quiet nftables.service 2>/dev/null; then
+        systemctl enable nftables.service >/dev/null 2>&1
+    fi
+
+    live_nft=$(nft list table ip tailscale_no_v4_direct 2>/dev/null || true)
+    if [[ -z $live_nft ]] || ! grep -Eq "udp dport ${current_port} counter" <<< "$live_nft" || ! grep -Eq "udp sport ${current_port} counter" <<< "$live_nft"; then
+        nft_needs_apply=1
+    fi
+
+    if ! systemctl is-active --quiet nftables.service; then
+        systemctl start nftables.service
+        nft_changed=1
+    elif (( nft_needs_apply )); then
+        systemctl reload nftables.service
+        nft_changed=1
+    fi
+    systemctl is-active --quiet nftables.service || die 'nftables.service failed to become active.'
+
+    if (( nft_changed )); then
+        printf 'Configured and loaded nftables rules (table ip tailscale_no_v4_direct, port %s).\n' "$current_port"
+    else
+        printf 'nftables configuration and live rules are already up to date (port %s).\n' "$current_port"
+    fi
+}
+
+cleanup_nft_block() {
+    local nft_conf=/etc/nftables.conf
+    local nft_bin="" tmp_nft="" removed_live=0 removed_conf=0
+
+    if command -v nft >/dev/null 2>&1; then
+        nft_bin=$(command -v nft)
+        if nft list table ip tailscale_no_v4_direct >/dev/null 2>&1; then
+            nft destroy table ip tailscale_no_v4_direct
+            removed_live=1
+        fi
+    fi
+
+    if [[ -f $nft_conf && ! -L $nft_conf ]] && grep -Eq '^[[:space:]]*table[[:space:]]+ip[[:space:]]+tailscale_no_v4_direct[[:space:]]*\{' "$nft_conf"; then
+        [[ -n $nft_bin ]] || die "Found tailscale_no_v4_direct in $nft_conf, but nft command is missing."
+        tmp_nft=$(mktemp /etc/.nftables-clean.XXXXXX)
+        trap 'rm -f -- "${tmp_nft:-}"' RETURN
+
+        awk '
+            /^[[:space:]]*destroy[[:space:]]+table[[:space:]]+ip[[:space:]]+tailscale_no_v4_direct[[:space:]]*;?[[:space:]]*$/ { next }
+            !skip && /^[[:space:]]*table[[:space:]]+ip[[:space:]]+tailscale_no_v4_direct[[:space:]]*\{/ {
+                skip = 1
+                depth = gsub(/\{/, "{") - gsub(/\}/, "}")
+                if (depth <= 0) skip = 0
+                next
+            }
+            skip {
+                depth += gsub(/\{/, "{") - gsub(/\}/, "}")
+                if (depth <= 0) skip = 0
+                next
+            }
+            { lines[++n] = $0 }
+            END {
+                while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--
+                for (i = 1; i <= n; i++) print lines[i]
+            }
+        ' "$nft_conf" > "$tmp_nft"
+
+        if ! grep -Eq '^[[:space:]]*[^#[:space:]]' "$tmp_nft"; then
+            printf '#!%s -f\n' "$nft_bin" > "$tmp_nft"
+        fi
+
+        nft --check --file "$tmp_nft"
+        if ! cmp -s -- "$tmp_nft" "$nft_conf"; then
+            chown root:root -- "$tmp_nft"
+            chmod 0755 -- "$tmp_nft"
+            mv -T -- "$tmp_nft" "$nft_conf"
+            tmp_nft=""
+            removed_conf=1
+        else
+            rm -f -- "$tmp_nft"
+            tmp_nft=""
+        fi
+    fi
+
+    if (( removed_live || removed_conf )); then
+        printf 'Removed tailscale_no_v4_direct nftables rules (live=%s, config=%s).\n' "$removed_live" "$removed_conf"
+    fi
+}
+
+install_port_script() {
+    local target_dir tmp_script
+    target_dir=$(dirname -- "$INSTALL_PATH")
+    mkdir -p -- "$target_dir"
+    tmp_script=$(mktemp "${target_dir}/.port-install.XXXXXX")
+    trap 'rm -f -- "${tmp_script:-}"' RETURN
+
+    cat > "$tmp_script" <<EOF
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+USE_NFT=${BLOCK_V4}
+EOF
+
+    cat >> "$tmp_script" <<'EOF'
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+
+(( EUID == 0 )) || die 'This script must be run as root.'
+if (( $# == 0 )); then
+    script=$(realpath -- "$0")
+    systemd-run --collect --service-type=exec --unit=tailscale-port-rotate -- "$script" --apply
+    printf '%s\n' 'Port rotation task started; SSH may disconnect briefly. After reconnecting, check: journalctl -u tailscale-port-rotate -n 30'
+    exit 0
+fi
+[[ $# == 1 && $1 == --apply ]] || die 'Usage: /root/port'
+
+nft_conf=/etc/nftables.conf
+ts_conf=/etc/default/tailscaled
+[[ -f $ts_conf && ! -L $ts_conf ]] || die 'Missing /etc/default/tailscaled.'
+if (( USE_NFT )); then
+    [[ -f $nft_conf && ! -L $nft_conf ]] || die 'Missing /etc/nftables.conf.'
+fi
+
+exec 9>/run/tailscale-port-rotate.lock
+flock -n 9 || die 'Another port rotation is already running.'
+if (( USE_NFT )); then
+    systemctl is-active --quiet nftables.service || die 'nftables.service is not active.'
+fi
+systemctl is-active --quiet tailscaled.service || die 'tailscaled.service is not active.'
+
+old_port=$(sed -nE 's/^[[:space:]]*PORT[[:space:]]*=[[:space:]]*"?([0-9]{1,5})"?[[:space:]]*$/\1/p' "$ts_conf")
+[[ $old_port =~ ^[0-9]{1,5}$ ]] && (( 10#$old_port <= 65535 )) || die 'Could not parse the current PORT setting.'
+sockets=$(ss -H -aun)
+new_port=$(awk -v old="$old_port" '
+    { endpoint=$4; sub(/^.*:/, "", endpoint); if (endpoint ~ /^[0-9]+$/) busy[endpoint+0]=1 }
+    END { for (port=41642; port<=65535; port++) if (port != old+0 && !(port in busy)) print port }
+' <<< "$sockets" | shuf -n 1)
+[[ -n $new_port ]] || die 'No available UDP port in range 41642-65535.'
+
+work=$(mktemp -d /etc/.tailscale-port.XXXXXX)
+rollback=0
+finish() {
+    local result=$? file
+    trap - EXIT
+    if (( rollback )); then
+        printf '%s\n' 'Rotation failed; rolling back to previous port and rules.' >&2
+        if (( USE_NFT )); then
+            if ! { systemctl stop tailscaled.service &&
+                   cp -aT -- "$work/nft.original" "$nft_conf" &&
+                   cp -aT -- "$work/ts.original" "$ts_conf" &&
+                   systemctl reload nftables.service &&
+                   systemctl restart tailscaled.service; }; then
+                printf 'Automatic rollback failed; backups preserved in %s\n' "$work" >&2
+                exit 1
+            fi
+        else
+            if ! { systemctl stop tailscaled.service &&
+                   cp -aT -- "$work/ts.original" "$ts_conf" &&
+                   systemctl restart tailscaled.service; }; then
+                printf 'Automatic rollback failed; backups preserved in %s\n' "$work" >&2
+                exit 1
+            fi
+        fi
+    fi
+    for file in nft.original nft.new ts.original ts.new; do
+        if [[ -e $work/$file ]]; then unlink "$work/$file"; fi
+    done
+    rmdir -- "$work"
+    exit "$result"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+cp -a -- "$ts_conf" "$work/ts.original"
+cp -a -- "$work/ts.original" "$work/ts.new"
+
+if (( USE_NFT )); then
+    cp -a -- "$nft_conf" "$work/nft.original"
+    cp -a -- "$work/nft.original" "$work/nft.new"
+
+    awk -v port="$new_port" '
+        /^[[:space:]]*destroy[[:space:]]+table[[:space:]]+ip[[:space:]]+tailscale_no_v4_direct[[:space:]]*;?[[:space:]]*$/ { next }
+        !inside && /^[[:space:]]*table[[:space:]]+ip[[:space:]]+tailscale_no_v4_direct[[:space:]]*\{/ {
+            print "destroy table ip tailscale_no_v4_direct"
+            inside = 1
+            depth = gsub(/\{/, "{") - gsub(/\}/, "}")
+            tables++
+            print
+            if (depth <= 0) inside = 0
+            next
+        }
+        inside {
+            if (/udp[[:space:]]+dport[[:space:]]+[0-9]+[[:space:]]+counter[[:space:]]+drop/) {
+                inbound += sub(/udp[[:space:]]+dport[[:space:]]+[0-9]+/, "udp dport " port)
+            }
+            if (/udp[[:space:]]+sport[[:space:]]+[0-9]+[[:space:]]+counter[[:space:]]+drop/) {
+                outbound += sub(/udp[[:space:]]+sport[[:space:]]+[0-9]+/, "udp sport " port)
+            }
+            depth += gsub(/\{/, "{") - gsub(/\}/, "}")
+            print
+            if (depth <= 0) inside = 0
+            next
+        }
+        { print }
+        END { if (tables != 1 || inside || inbound != 1 || outbound != 1) exit 1 }
+    ' "$work/nft.original" > "$work/nft.new" || die 'Unexpected IPv4 nftables rule structure; no changes made.'
+    nft --check --file "$work/nft.new"
+fi
+
+awk -v port="$new_port" '
+    /^[[:space:]]*PORT[[:space:]]*=/ { print "PORT=\"" port "\""; count++; next }
+    { print }
+    END { if (count != 1) exit 1 }
+' "$work/ts.original" > "$work/ts.new" || die 'Unexpected PORT definition count; no changes made.'
+
+printf 'Rotating Tailscale UDP listen port from %s to %s.\n' "$old_port" "$new_port"
+rollback=1
+systemctl stop tailscaled.service
+if (( USE_NFT )); then
+    mv -T -- "$work/nft.new" "$nft_conf"
+fi
+mv -T -- "$work/ts.new" "$ts_conf"
+if (( USE_NFT )); then
+    systemctl reload nftables.service
+fi
+systemctl restart tailscaled.service
+
+for attempt in {1..20}; do
+    pid=$(systemctl show --property=MainPID --value tailscaled.service)
+    if [[ $pid =~ ^[1-9][0-9]*$ ]] &&
+       grep -Fq "pid=$pid," <<< "$(ss -4 -H -lunp "sport = :$new_port")" &&
+       grep -Fq "pid=$pid," <<< "$(ss -6 -H -lunp "sport = :$new_port")"; then
+        rollback=0
+        printf 'Rotation succeeded: tailscaled is listening on IPv4 and IPv6 UDP %s.\n' "$new_port"
+        exit 0
+    fi
+    sleep 0.5
+done
+die "tailscaled is not listening on both IPv4 and IPv6 UDP $new_port."
+EOF
+
+    bash -n "$tmp_script"
+    if [[ -f $INSTALL_PATH && ! -L $INSTALL_PATH ]] && cmp -s -- "$tmp_script" "$INSTALL_PATH"; then
+        rm -f -- "$tmp_script"
+        tmp_script=""
+        if ensure_file_mode "$INSTALL_PATH" 700; then
+            printf 'Updated permissions on %s (USE_NFT=%s).\n' "$INSTALL_PATH" "$BLOCK_V4"
+        else
+            printf '%s is already up to date (USE_NFT=%s).\n' "$INSTALL_PATH" "$BLOCK_V4"
+        fi
+    else
+        chown root:root -- "$tmp_script"
+        chmod 0700 -- "$tmp_script"
+        mv -T -- "$tmp_script" "$INSTALL_PATH"
+        tmp_script=""
+        printf 'Installed %s (USE_NFT=%s).\n' "$INSTALL_PATH" "$BLOCK_V4"
+    fi
+}
+
+if (( BLOCK_V4 )); then
+    configure_nft
+else
+    cleanup_nft_block
+fi
+install_port_script
+
+if (( ROTATE_NOW )); then
+    exec "$INSTALL_PATH"
+fi
